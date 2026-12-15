@@ -1253,8 +1253,9 @@ mod tests {
     #[test]
     fn launch_tool_cycles_in_spec_order() {
         assert_eq!(next_launch_tool(Tool::Claude), Tool::Gemini);
-        assert_eq!(prev_launch_tool(Tool::Claude), Tool::Grok);
-        assert_eq!(next_launch_tool(Tool::Grok), Tool::Claude);
+        assert_eq!(prev_launch_tool(Tool::Claude), Tool::Cline);
+        assert_eq!(next_launch_tool(Tool::Grok), Tool::Cline);
+        assert_eq!(next_launch_tool(Tool::Cline), Tool::Claude);
         let mut tool = Tool::Claude;
         for _ in launchable_tools() {
             assert_eq!(prev_launch_tool(next_launch_tool(tool)), tool);

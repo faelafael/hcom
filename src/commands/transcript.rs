@@ -1701,6 +1701,10 @@ View transport messages with: hcom events --remote-fetch --device ABCD --partici
             ("/home/user/.pi/agent/sessions/x/20260603_abc.jsonl", "pi"),
             ("/home/user/.omp/agent/sessions/x/20260603_abc.jsonl", "omp"),
             ("/home/user/.hermes/state.db", "hermes"),
+            (
+                "/home/user/.cline/data/sessions/x/session.jsonl",
+                "cline",
+            ),
         ];
         let expected: std::collections::HashSet<&str> =
             crate::integration_spec::released_tool_names()

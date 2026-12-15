@@ -6,6 +6,7 @@
 //! cannot drift into a second tool registry.
 
 pub mod claude;
+pub mod cline;
 pub mod codex;
 pub mod copilot;
 pub mod cursor;
@@ -46,6 +47,7 @@ pub enum TranscriptBackend {
     PiJsonl,
     GrokUpdatesJsonl,
     HermesSqlite,
+    ClineJsonl,
 }
 
 impl TranscriptBackend {
@@ -76,6 +78,7 @@ enum TranscriptDiscovery {
     OmpSessions,
     GrokSessions,
     HermesDatabase,
+    ClineSessions,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +154,11 @@ static TRANSCRIPT_PROFILES: &[TranscriptProfile] = &[
         tool: Tool::Qoder,
         backend: TranscriptBackend::ClaudeJsonl,
         discovery: TranscriptDiscovery::QoderProjects,
+    },
+    TranscriptProfile {
+        tool: Tool::Cline,
+        backend: TranscriptBackend::ClineJsonl,
+        discovery: TranscriptDiscovery::ClineSessions,
     },
     TranscriptProfile {
         tool: Tool::Grok,
@@ -260,6 +268,9 @@ pub fn read(
             }
             opencode::parse_opencode_sqlite_with_usage(path, sid)
         }
+        TranscriptBackend::ClineJsonl => {
+            crate::transcript::cline::parse_cline_jsonl_with_usage(path, opts.detailed)
+        }
         TranscriptBackend::HermesSqlite => {
             let sid = opts.session_id.as_deref().unwrap_or("");
             if sid.is_empty() {
@@ -295,7 +306,9 @@ pub fn detect_tool_from_path(path: &str) -> Option<Tool> {
     // Prefer format- or product-specific signatures before broad directory
     // fallbacks. Unknown generic JSON/JSONL/DB files stay unknown rather than
     // being silently assigned a parser.
-    if lower.contains("antigravity") || lower.contains("/agy/") || lower.contains("/agy-") {
+    if lower.contains("/.cline/") || lower.contains("/cline/sessions/") {
+        Some(Tool::Cline)
+    } else if lower.contains("antigravity") || lower.contains("/agy/") || lower.contains("/agy-") {
         Some(Tool::Antigravity)
     } else if file_name == "updates.jsonl" {
         // Only Grok writes `updates.jsonl` (`$GROK_HOME/sessions/<cwd>/<id>/`,
@@ -401,6 +414,13 @@ fn env_or_default_dir(env_var: &str, default: PathBuf) -> PathBuf {
 ///
 /// Resume/fork lookup and disk-wide transcript search deliberately share this
 /// resolver so environment overrides cannot drift between workflows.
+pub(crate) fn cline_sessions_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    env_or_default_dir("CLINE_CONFIG_DIR", home.join(".cline"))
+        .join("data")
+        .join("sessions")
+}
+
 pub(crate) fn claude_projects_dir() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_default();
     env_or_default_dir("CLAUDE_CONFIG_DIR", home.join(".claude")).join("projects")
@@ -620,6 +640,9 @@ pub fn disk_search_roots(tool: Tool) -> Vec<PathBuf> {
         TranscriptDiscovery::OmpSessions => omp_session_roots(),
         TranscriptDiscovery::GrokSessions => {
             vec![crate::transcript::grok::grok_config_dir().join("sessions")]
+        }
+        TranscriptDiscovery::ClineSessions => {
+            vec![cline_sessions_dir()]
         }
         TranscriptDiscovery::OpenCodeDatabase
         | TranscriptDiscovery::KiloDatabase

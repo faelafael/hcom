@@ -1203,6 +1203,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "grok",
     "grok-build",
     "hermes",
+    "cline",
 ];
 
 fn forkable_tool_names() -> String {
