@@ -25,6 +25,7 @@ pub enum Tool {
     Pi,
     Omp,
     Hermes,
+    Cline,
     Adhoc,
 }
 
@@ -128,7 +129,7 @@ impl Tool {
                 crate::hooks::hermes::remove_hermes_plugin().map_err(|e| format!("{e:#}"))
             }
             // Per-run from the start: never installed anything globally.
-            Tool::Qoder | Tool::Grok => Ok(false),
+            Tool::Qoder | Tool::Grok | Tool::Cline => Ok(false),
             Tool::Gemini => persistent(installed(), crate::hooks::gemini::remove_gemini_hooks),
             Tool::Antigravity => persistent(
                 installed(),

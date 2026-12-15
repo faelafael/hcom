@@ -6,6 +6,7 @@
 
 mod bootstrap;
 mod claude_actor;
+mod cline_worker;
 mod cli_context;
 pub mod commands;
 mod config;

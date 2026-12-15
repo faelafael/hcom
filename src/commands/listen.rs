@@ -112,7 +112,7 @@ fn set_adhoc_listening(
     instance_data: &serde_json::Value,
     context: &str,
 ) {
-    if is_adhoc(instance_data) {
+    if is_adhoc(instance_data) || crate::cline_worker::is_cline_data(instance_data) {
         set_status(db, instance_name, ST_LISTENING, context, Default::default());
     }
 }
@@ -126,7 +126,7 @@ fn set_listen_done_status(
     instance_data: &serde_json::Value,
     context: &str,
 ) {
-    if is_adhoc(instance_data) {
+    if is_adhoc(instance_data) || crate::cline_worker::is_cline_data(instance_data) {
         set_status(db, instance_name, ST_INACTIVE, context, Default::default());
     }
 }
@@ -352,6 +352,24 @@ fn listen_loop(
 
         // Check for unread messages
         if let Some(batch) = InlineBatch::take(db, instance_name) {
+            // Cline worker: run one headless execution for the first message
+            // and reply to its sender. The cursor advances only after the
+            // reply is sent; on failure the message stays unread. The loop
+            // then continues so the worker keeps serving this agent.
+            if crate::cline_worker::is_cline_data(instance_data) {
+                crate::cli_context::claim_inline_delivery();
+                if crate::cline_worker::process_first_message(db, instance_name, &batch.messages) {
+                    if let Some(last) = batch.messages.last().and_then(|m| m.event_id) {
+                        let _ = db.advance_instance_cursor(instance_name, last);
+                    }
+                    set_listen_done_status(db, instance_name, instance_data, "cline replied");
+                } else {
+                    set_listen_done_status(db, instance_name, instance_data, "cline run failed");
+                    // Stop after a failed run: messages stay unread for retry.
+                    return 1;
+                }
+                continue;
+            }
             // listen delivers this batch itself (or leaves it unread on a failed
             // write); the router must not deliver another one after it.
             crate::cli_context::claim_inline_delivery();

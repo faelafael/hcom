@@ -839,6 +839,7 @@ impl ScreenTracker {
             // Grok: prompt-empty gate uses generic scrape when available; no
             // tool-specific VT100 input parser yet.
             Ok(Tool::Grok) => None,
+            Ok(Tool::Cline) => None, // Cline has no PTY screen; headless worker only
             Ok(Tool::Adhoc) => None,
             Err(_) => None,
         }

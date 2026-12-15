@@ -1748,7 +1748,7 @@ fn extract_cwd_from_transcript(path: &str, tool: Tool) -> Option<String> {
             }
         }),
         // Found through their own session stores, not a transcript path.
-        Tool::OpenCode | Tool::Kilo | Tool::Hermes | Tool::Adhoc => None,
+        Tool::OpenCode | Tool::Kilo | Tool::Hermes | Tool::Adhoc | Tool::Cline => None,
     }
 }
 

@@ -137,6 +137,8 @@ pub fn adapter(tool: Tool) -> Option<&'static PerRunAdapter> {
         Tool::Kilo => Some(&crate::hooks::opencode::KILO_PER_RUN),
         // No hooks at all: status and delivery come over Grok's ACP.
         Tool::Grok => Some(&crate::delivery::grok::PER_RUN),
+        // No hooks: Cline is driven headless by the cline worker.
+        Tool::Cline => Some(&crate::cline_worker::PER_RUN),
         // Cursor stays persistent: cursor-agent loads --plugin-dir hooks
         // asynchronously and beforeSubmitPrompt/stop often never fire from them.
         // Hermes has no per-run plugin path; hcom installs into the launch's

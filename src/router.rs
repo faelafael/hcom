@@ -156,7 +156,7 @@ fn dispatch_hook_for_tool(tool: Tool, hook: &str, args: &[String]) -> (i32, Stri
             crate::hooks::qoder::dispatch_qoder_hook_native(hook),
             String::new(),
         ),
-        Tool::Grok | Tool::Adhoc => unreachable!("{} has no hooks", tool.as_str()),
+        Tool::Grok | Tool::Adhoc | Tool::Cline => unreachable!("{} has no hooks", tool.as_str()),
     }
 }
 

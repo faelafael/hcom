@@ -447,6 +447,9 @@ const COPILOT_HOOKS: &[&str] = &[
 /// Grok has no hooks: status and delivery come over its ACP (`delivery/grok.rs`).
 const GROK_HOOKS: &[&str] = &[];
 
+/// Cline has no hcom hooks; the cline worker drives it headless.
+const CLINE_HOOKS: &[&str] = &[];
+
 // ── Help examples / extra-env tables ────────────────────────────────────
 
 const CLAUDE_HELP_EXAMPLES: &[HelpEntry] = &[(
@@ -543,6 +546,14 @@ const GROK_HELP_EXAMPLES: &[HelpEntry] = &[
         "Flags forwarded to grok",
     ),
     ("hcom grok --always-approve", "Auto-approve tool executions"),
+];
+
+const CLINE_HELP_EXAMPLES: &[HelpEntry] = &[
+    (
+        "hcom cline --model cline-free/nemotron-3.5-super-vl",
+        "Flags forwarded to cline (headless)",
+    ),
+    ("hcom cline --thinking high", "Reasoning effort for cline"),
 ];
 
 const COPILOT_HELP_EXAMPLES: &[HelpEntry] = &[
@@ -1309,6 +1320,55 @@ static GROK_RESUME_FLAGS: ArgFlags = ArgFlags {
         ("-p", "--single"),
         ("-w", "--worktree"),
         ("-c", "--continue"),
+    ],
+    positional_prompt: true,
+    ..ArgFlags::EMPTY
+};
+
+/// Cline (commander). Positional prompt; `--id` resumes a session.
+static CLINE_RESUME_FLAGS: ArgFlags = ArgFlags {
+    value: &[
+        "--model",
+        "--provider",
+        "--thinking",
+        "--cwd",
+        "--config",
+        "--data-dir",
+        "--hooks-dir",
+        "--timeout",
+        "--retries",
+        "--system",
+        "--key",
+    ],
+    boolean: &[
+        "--json",
+        "--yolo",
+        "--plan",
+        "--color",
+        "--no-color",
+        "--verbose",
+        "--help",
+        "--version",
+        "--update",
+        "--kanban",
+        "--acp",
+        "--zen",
+        "--tui",
+        "--worktree",
+    ],
+    drop: &["--id", "--cwd", "--data-dir"],
+    aliases: &[
+        ("-m", "--model"),
+        ("-P", "--provider"),
+        ("-k", "--key"),
+        ("-c", "--cwd"),
+        ("-t", "--timeout"),
+        ("-s", "--system"),
+        ("-i", "--tui"),
+        ("-z", "--zen"),
+        ("-v", "--verbose"),
+        ("-h", "--help"),
+        ("-V", "--version"),
     ],
     positional_prompt: true,
     ..ArgFlags::EMPTY
@@ -2313,6 +2373,68 @@ pub static GROK: IntegrationSpec = IntegrationSpec {
     },
 };
 
+pub static CLINE: IntegrationSpec = IntegrationSpec {
+    tool: Tool::Cline,
+    name: "cline",
+    label: "Cline",
+    aliases: &[],
+    cli_binary: "cline",
+    tui_prefix: "cli ",
+    adhoc_icon: None,
+    released: true,
+    // No TUI: the worker runs `cline` headless per message, so there is no
+    // composer to parse and no ready footer to wait for.
+    ready_patterns: &[],
+    pty: PtySpec {
+        delivery_start_timeout_secs: 10,
+        console_input: ConsoleInput::Vt,
+        pre_enter_settle_ms: 0,
+    },
+    instance_state_env: &[],
+    detection: DetectionSpec::NONE,
+    hooks: HooksSpec {
+        names: CLINE_HOOKS,
+        shared_hooks_with: None,
+        invocation: HookInvocation::Argv,
+    },
+    gates: GatesSpec {
+        require_idle: true,
+        require_ready_prompt: false,
+        require_prompt_empty: false,
+        block_on_user_activity: true,
+        block_on_approval: true,
+        launch_requires_ready: false,
+        launch_ready_on_plugin_bind: false,
+    },
+    launch: LaunchSpec {
+        args_env: Some("HCOM_CLINE_ARGS"),
+        config_dir_env: Some("CLINE_CONFIG_DIR"),
+        initial_prompt: InitialPromptShape::Positional,
+        uses_pty_default: true,
+        max_launch_count: 10,
+        background: BackgroundMode::HeadlessPty,
+    },
+    args: &CLINE_RESUME_FLAGS,
+    resume: Some(ResumeSpec {
+        resume: ResumeArgs::Flag("--id"),
+        fork: None,
+        merge: ResumeMerge::Append,
+    }),
+    help: HelpSpec {
+        unique_examples: CLINE_HELP_EXAMPLES,
+        extra_env: &[],
+        notes: &[
+            "Cline runs headless (no TUI): one `cline` execution per message.",
+            "Resume uses --id; session id is stored per agent name.",
+        ],
+    },
+    status_detail: StatusDetailSpec {
+        bash: &["Bash"],
+        file: &["Write", "Edit"],
+        delegate: &["Task"],
+    },
+};
+
 pub static ADHOC: IntegrationSpec = IntegrationSpec {
     tool: Tool::Adhoc,
     name: "adhoc",
@@ -2385,6 +2507,7 @@ pub static ALL: &[&IntegrationSpec] = &[
     &COPILOT,
     &QODER,
     &GROK,
+    &CLINE,
     &ADHOC,
 ];
 
@@ -2406,6 +2529,7 @@ impl Tool {
             Tool::Copilot => &COPILOT,
             Tool::Qoder => &QODER,
             Tool::Grok => &GROK,
+            Tool::Cline => &CLINE,
             Tool::Adhoc => &ADHOC,
         }
     }
@@ -2593,7 +2717,8 @@ mod tests {
                 | Tool::Omp
                 | Tool::Copilot
                 | Tool::Qoder
-                | Tool::Grok => true,
+                | Tool::Grok
+                | Tool::Cline => true,
                 Tool::Gemini | Tool::Antigravity | Tool::Cursor | Tool::Kimi | Tool::Hermes => {
                     false
                 }
@@ -2685,6 +2810,7 @@ mod tests {
             Tool::Kimi,
             Tool::Copilot,
             Tool::Qoder,
+            Tool::Cline,
             Tool::Grok,
             Tool::Pi,
             Tool::Omp,
@@ -2758,7 +2884,8 @@ mod tests {
         assert!(names.contains(&"grok"));
         assert!(names.contains(&"omp"));
         assert!(names.contains(&"hermes"));
-        assert_eq!(names.len(), 14);
+        assert!(names.contains(&"cline"));
+        assert_eq!(names.len(), 15);
     }
 
     #[test]

@@ -699,7 +699,9 @@ fn start_bare(db: &HcomDb, ctx: &HcomContext, explicit_name: Option<&str>) -> Re
     .then(|| resolve_native_session_id(ctx))
     .flatten();
     let session_id = launched_session_id.as_ref().or(adhoc_session_id.as_ref());
-    let tool = if ctx.process_id.is_some() {
+    let tool = if ctx.process_id.is_some()
+        || ctx.tool == crate::tool::Tool::Cline
+    {
         ctx.tool.as_str()
     } else {
         "adhoc"

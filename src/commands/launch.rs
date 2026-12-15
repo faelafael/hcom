@@ -35,6 +35,32 @@ pub fn run(argv: &[String], flags: &GlobalFlags) -> Result<i32> {
         bail!("Too many agents requested (max {}).", max_count);
     }
 
+    // Cline has no TUI in this fork: register the agent(s) and start a
+    // detached headless worker (`hcom listen` with HCOM_TOOL=cline) instead
+    // of launching a terminal.
+    if launch_tool.tool() == crate::tool::Tool::Cline {
+        if tool_args.iter().any(|a| a == "-i" || a == "--tui") {
+            bail!("Cline TUI is not supported by hcom; cline runs headless per message.");
+        }
+        if hcom_flags.device.is_some() {
+            bail!("Remote cline launch is not supported; run it on the target device.");
+        }
+        let model = crate::cline_worker::flag_value(&tool_args, &["-m", "--model"]);
+        let thinking = crate::cline_worker::flag_value(&tool_args, &["--thinking"]);
+        let db = HcomDb::open()?;
+        let names = crate::cline_worker::register_and_start_workers(
+            &db,
+            count,
+            hcom_flags.tag.as_deref(),
+            model.as_deref(),
+            thinking.as_deref(),
+        )?;
+        for name in &names {
+            println!("{name}");
+        }
+        return Ok(0);
+    }
+
     let tag = hcom_flags.tag;
     let terminal = hcom_flags.terminal;
     let headless = hcom_flags.headless;
