@@ -133,6 +133,55 @@ pub fn do_resume(
     let hcom_config = load_hcom_config();
     let ctx = crate::shared::HcomContext::from_os();
 
+    // Cline resume (section 8-B): a fresh headless session whose prompt is
+    // the stored session list, one instruction, then the new message. No
+    // `--id` resume and no stored snapshot are involved.
+    if !fork {
+        if let Ok(Some(inst)) = db.get_instance_full(&name) {
+            if inst.tool != Tool::Cline.as_str() {
+                // fall through to generic resume
+            } else {
+                let (dir_override, launch_flags, clean_extra) =
+                    extract_resume_flags(extra_args);
+                let message = launch_flags
+                    .initial_prompt
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| clean_extra.join(" "));
+                if message.trim().is_empty() {
+                    bail!("hcom r needs a message for cline resume (after the agent name)");
+                }
+                let cwd = match dir_override {
+                    Some(dir) => {
+                        let path = std::path::Path::new(&dir);
+                        if !path.is_dir() {
+                            bail!("--dir path does not exist or is not a directory: {dir}");
+                        }
+                        path.canonicalize()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or(dir)
+                    }
+                    None if !inst.directory.is_empty()
+                        && std::path::Path::new(&inst.directory).is_dir() =>
+                    {
+                        inst.directory.clone()
+                    }
+                    None => std::env::current_dir()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| ".".to_string()),
+                };
+                let cwd_path = std::path::Path::new(&cwd).to_path_buf();
+                match crate::cline_worker::run_resume_session(&db, &name, &cwd_path, &message) {
+                    Ok(reply) => {
+                        println!("{reply}");
+                        return Ok(0);
+                    }
+                    Err(e) => bail!("cline resume failed for '{name}': {e}"),
+                }
+            }
+        }
+    }
+
     if let Some((base_name, device)) = crate::relay::control::split_device_suffix(&name) {
         if fork {
             let has_dir = extra_args

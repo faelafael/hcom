@@ -5,13 +5,22 @@
 //! for a Cline agent: it takes unread batches one message at a time, runs
 //! Cline headless, and sends the reply back to the original sender.
 //!
-//! Session handling: the session id is stored per agent name in the kv
-//! table. Before a run we snapshot `cline history --json`; after the run we
-//! take the newest session for the agent's working directory. Resuming uses
-//! `--id <session-id>`. Cline 3.0.76 fails every `--id --json` resume with
-//! "JSON output mode requires a prompt argument or piped stdin"; only that
-//! exact error falls back to a fresh session with the recent exchange baked
-//! into the prompt. Other errors do not fall back.
+//! Section 8 design (no `--id --json` resume, no baked history):
+//! - Mode A (normal message): a fresh Cline session with the message only.
+//!   The new session id is appended to the per-agent list in kv
+//!   `cline:<name>:sessions` (newest first, at most 5 kept). That list is
+//!   the source for the mode B listing.
+//! - Mode B (`hcom r <name>` only): a fresh Cline session whose prompt is
+//!   the session list (id + date, title when present), one instruction in
+//!   Portuguese telling the agent to revisit those sessions first, then the
+//!   new message. Revisiting works without a TUI: `cline history export
+//!   <id>` writes an HTML file, and the session files under
+//!   `~/.cline/data/sessions/<id>/` hold the raw messages. The resume run
+//!   uses `-y` so the agent can run those reads; without tool approval a
+//!   headless revisit aborts.
+//!
+//! Session ids are found by snapshotting `cline history --json` before and
+//! after a run, filtered by the agent's working directory.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -21,8 +30,10 @@ use crate::shared::identity::{SenderIdentity, SenderKind};
 
 const DEFAULT_MODEL: &str = "cline-free/nemotron-3.5-super-vl";
 const DEFAULT_THINKING: &str = "high";
-const MAX_CONTEXT_CHARS: usize = 12_000;
-const RESUME_DEFECT_MARKER: &str = "JSON output mode requires a prompt argument";
+const MAX_SESSIONS_KEPT: usize = 5;
+
+/// Instruction required by section 8-B, verbatim in Portuguese.
+const RESUME_INSTRUCTION: &str = "Esta é uma continuação direta das sessões listadas. Antes de responder, revisite essas sessões para obter o contexto necessário.";
 
 pub(crate) static PER_RUN: crate::hooks::runtime::PerRunAdapter =
     crate::hooks::runtime::PerRunAdapter {
@@ -43,11 +54,8 @@ pub(crate) fn is_cline_data(instance_data: &serde_json::Value) -> bool {
     instance_data.get("tool").and_then(|v| v.as_str()) == Some("cline")
 }
 
-fn session_key(name: &str) -> String {
-    format!("cline:{name}:session")
-}
-fn context_key(name: &str) -> String {
-    format!("cline:{name}:context")
+fn sessions_key(name: &str) -> String {
+    format!("cline:{name}:sessions")
 }
 fn model_key(name: &str) -> String {
     format!("cline:{name}:model")
@@ -79,6 +87,13 @@ fn load_option(db: &HcomDb, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionEntry {
+    pub id: String,
+    pub date: String,
+    pub title: Option<String>,
+}
+
 /// Parse the last `run_result` line of Cline `--json` output.
 fn parse_run_result(output: &str) -> Option<String> {
     let mut text: Option<String> = None;
@@ -95,10 +110,11 @@ fn parse_run_result(output: &str) -> Option<String> {
     text
 }
 
-/// Snapshot session ids from `cline history --json`, newest first.
-fn history_session_ids(cwd: &Path) -> Vec<String> {
+/// Read `cline history --json` once. Returns raw entries (newest first as
+/// reported by the CLI) filtered to sessions created in `cwd`.
+fn history_entries(cwd: &Path) -> Vec<serde_json::Value> {
     let output = Command::new("cline")
-        .args(["history", "--json", "--limit", "20"])
+        .args(["history", "--json", "--limit", "50"])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .output();
@@ -115,6 +131,14 @@ fn history_session_ids(cwd: &Path) -> Vec<String> {
     items
         .iter()
         .filter(|item| item.get("cwd").and_then(|v| v.as_str()) == Some(cwd_str.as_ref()))
+        .cloned()
+        .collect()
+}
+
+/// Snapshot session ids from `cline history --json`, newest first.
+fn history_session_ids(cwd: &Path) -> Vec<String> {
+    history_entries(cwd)
+        .iter()
         .filter_map(|item| item.get("sessionId").and_then(|v| v.as_str()).map(str::to_string))
         .collect()
 }
@@ -124,33 +148,137 @@ fn new_session_id(before: &[String], after: &[String]) -> Option<String> {
     after.iter().find(|id| !before.contains(*id)).cloned()
 }
 
-fn trim_context(context: &str) -> String {
-    if context.chars().count() <= MAX_CONTEXT_CHARS {
-        return context.to_string();
-    }
-    let mut kept = String::new();
-    for line in context.lines().rev() {
-        if kept.chars().count() + line.chars().count() + 1 > MAX_CONTEXT_CHARS {
-            break;
-        }
-        if !kept.is_empty() {
-            kept.push('\n');
-        }
-        kept.push_str(line);
-    }
-    let mut lines: Vec<&str> = kept.lines().collect();
-    lines.reverse();
-    lines.join("\n")
+/// Date + title for one history entry. Title lives under metadata.title.
+fn entry_date_title(item: &serde_json::Value) -> (String, Option<String>) {
+    let raw = item
+        .get("updatedAt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.get("startedAt").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let date = raw.get(..10).unwrap_or(raw).to_string();
+    let title = item
+        .get("metadata")
+        .and_then(|m| m.get("title"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    (date, title)
 }
 
-/// Build the prompt with the bounded recent exchange prepended.
-fn build_prompt(context: &str, message: &str) -> String {
-    let trimmed = trim_context(context);
-    if trimmed.is_empty() {
-        message.to_string()
+/// Load the stored session list (newest first), at most 5 entries.
+pub(crate) fn load_sessions(db: &HcomDb, name: &str) -> Vec<SessionEntry> {
+    let raw = db
+        .kv_get(&sessions_key(name))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    parse_sessions_value(&raw)
+}
+
+fn parse_sessions_value(raw: &str) -> Vec<SessionEntry> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<SessionEntry> = items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(|v| v.as_str())?;
+            if id.trim().is_empty() {
+                return None;
+            }
+            Some(SessionEntry {
+                id: id.to_string(),
+                date: item
+                    .get("date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string()),
+            })
+        })
+        .collect();
+    out.truncate(MAX_SESSIONS_KEPT);
+    out
+}
+
+/// Prepend a new session id (with its history date/title when known) and
+/// persist only the 5 newest. Returns the stored list.
+fn record_session(db: &HcomDb, name: &str, entry: SessionEntry) -> Vec<SessionEntry> {
+    let mut list = load_sessions(db, name);
+    list.retain(|e| e.id != entry.id);
+    list.insert(0, entry);
+    list.truncate(MAX_SESSIONS_KEPT);
+    persist_sessions(db, name, &list);
+    list
+}
+
+fn persist_sessions(db: &HcomDb, name: &str, list: &[SessionEntry]) {
+    let value = serde_json::Value::Array(
+        list.iter()
+            .map(|e| {
+                let mut obj = serde_json::json!({ "id": e.id, "date": e.date });
+                if let Some(title) = &e.title {
+                    obj["title"] = serde_json::json!(title);
+                }
+                obj
+            })
+            .collect(),
+    );
+    let _ = db.kv_set(&sessions_key(name), Some(&value.to_string()));
+}
+
+/// Build the stored entry for a fresh session id using history metadata.
+fn entry_for_new_id(entries: &[serde_json::Value], id: &str) -> SessionEntry {
+    if let Some(item) = entries
+        .iter()
+        .find(|it| it.get("sessionId").and_then(|v| v.as_str()) == Some(id))
+    {
+        let (date, title) = entry_date_title(item);
+        SessionEntry {
+            id: id.to_string(),
+            date,
+            title,
+        }
     } else {
-        format!("Earlier exchange (context only):\n{trimmed}\n\nNew message:\n{message}")
+        SessionEntry {
+            id: id.to_string(),
+            date: String::new(),
+            title: None,
+        }
     }
+}
+
+/// Format the section 8-B listing: id + date, title only when present.
+/// Extra fields are dropped first; the number of sessions never shrinks.
+fn format_session_list(entries: &[SessionEntry]) -> String {
+    entries
+        .iter()
+        .map(|e| match (&e.title, e.date.is_empty()) {
+            (Some(title), false) => format!("- {} ({}) — {}", e.id, e.date, title),
+            (Some(title), true) => format!("- {} — {}", e.id, title),
+            (None, false) => format!("- {} ({})", e.id, e.date),
+            (None, true) => format!("- {}", e.id),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Build the mode B prompt: listing, then the instruction, then the message.
+fn build_resume_prompt(entries: &[SessionEntry], message: &str) -> String {
+    format!(
+        "Sessões anteriores deste agente:\n{}\n\n{}\n\nNova mensagem:\n{}",
+        format_session_list(entries),
+        RESUME_INSTRUCTION,
+        message
+    )
 }
 
 struct RunOutcome {
@@ -158,14 +286,22 @@ struct RunOutcome {
     error_text: String,
 }
 
-fn run_cline(cwd: &Path, model: &str, thinking: &str, session_id: Option<&str>, prompt: &str) -> RunOutcome {
+fn run_cline(cwd: &Path, model: &str, thinking: &str, allow_tools: bool, prompt: &str) -> RunOutcome {
     let mut command = Command::new("cline");
-    command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .args(["--json", "--auto-approve", "false", "-m", model, "--thinking", thinking]);
-    if let Some(id) = session_id {
-        command.args(["--id", id]);
+    command.current_dir(cwd).stdin(Stdio::null());
+    if allow_tools {
+        // Mode B must revisit old sessions by running export/read tools.
+        command.args(["--json", "-y", "-m", model, "--thinking", thinking]);
+    } else {
+        command.args([
+            "--json",
+            "--auto-approve",
+            "false",
+            "-m",
+            model,
+            "--thinking",
+            thinking,
+        ]);
     }
     command.arg(prompt);
     match command.output() {
@@ -180,10 +316,36 @@ fn run_cline(cwd: &Path, model: &str, thinking: &str, session_id: Option<&str>, 
     }
 }
 
-/// Process the first message of a batch. Returns true when a reply was sent
-/// and the caller may advance the cursor past the whole batch (the normal
-/// `InlineBatch::emit` path prints the messages and advances).
-///
+/// Run one fresh Cline session for `prompt` in `cwd`, record its id for
+/// `name`, and return the reply text.
+pub(crate) fn run_fresh_session(
+    db: &HcomDb,
+    name: &str,
+    cwd: &Path,
+    allow_tools: bool,
+    prompt: &str,
+) -> Result<String, String> {
+    let model = load_option(db, &model_key(name), DEFAULT_MODEL);
+    let thinking = load_option(db, &thinking_key(name), DEFAULT_THINKING);
+    let before = history_session_ids(cwd);
+    let outcome = run_cline(cwd, &model, &thinking, allow_tools, prompt);
+    let Some(reply) = outcome.text.filter(|t| !t.trim().is_empty()) else {
+        let first = outcome.error_text.lines().next().unwrap_or("no output");
+        return Err(format!("cline run failed: {first}"));
+    };
+    if let Some(id) = find_new_session_id(db, cwd, &before) {
+        let _ = record_session(db, name, entry_for_new_id(&history_entries(cwd), &id));
+    }
+    Ok(reply)
+}
+
+fn find_new_session_id(_db: &HcomDb, cwd: &Path, before: &[String]) -> Option<String> {
+    let after = history_session_ids(cwd);
+    new_session_id(before, &after)
+}
+
+/// Process the first message of a batch (mode A). Returns true when a reply
+/// was sent and the caller may advance the cursor past the whole batch.
 /// On failure the message stays unread: the caller must not advance.
 pub(crate) fn process_first_message(
     db: &HcomDb,
@@ -199,74 +361,47 @@ pub(crate) fn process_first_message(
         return false;
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let model = load_option(db, &model_key(instance_name), DEFAULT_MODEL);
-    let thinking = load_option(db, &thinking_key(instance_name), DEFAULT_THINKING);
-    let context = db
-        .kv_get(&context_key(instance_name))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let saved_session = db
-        .kv_get(&session_key(instance_name))
-        .ok()
-        .flatten()
-        .filter(|v| !v.trim().is_empty());
-
-    let before = history_session_ids(&cwd);
-    let prompt = build_prompt(&context, &msg.text);
-
-    let mut outcome = run_cline(&cwd, &model, &thinking, saved_session.as_deref(), &prompt);
-    let mut fell_back = false;
-    if outcome.text.is_none()
-        && saved_session.is_some()
-        && outcome.error_text.contains(RESUME_DEFECT_MARKER)
-    {
-        // Known Cline 3.0.76 defect: --id --json resume always fails.
-        // Fall back to a fresh session; context above keeps continuity.
-        outcome = run_cline(&cwd, &model, &thinking, None, &prompt);
-        fell_back = true;
-    }
-    let Some(reply) = outcome.text.filter(|t| !t.trim().is_empty()) else {
-        eprintln!(
-            "cline worker: cline run failed for {instance_name}: {}",
-            outcome.error_text.lines().next().unwrap_or("no output")
-        );
-        return false;
-    };
-
-    let after = history_session_ids(&cwd);
-    let fresh = new_session_id(&before, &after);
-    let next_session = fresh.or(saved_session.clone());
-    if let Some(id) = &next_session {
-        let _ = db.kv_set(&session_key(instance_name), Some(id));
-    }
-    if fell_back {
-        eprintln!("cline worker: resume failed on cline 3.0.76; used fresh session {next_session:?}");
-    }
-
-    let identity = SenderIdentity {
-        kind: SenderKind::Instance,
-        name: instance_name.to_string(),
-        instance_data: None,
-        session_id: None,
-    };
-    let targets = [sender.to_string()];
-    match crate::commands::send::send_message(db, &identity, &reply, None, Some(&targets)) {
-        Ok(_) => {
-            let exchange = format!("User: {}\nCline: {}", msg.text, reply);
-            let joined = if context.is_empty() {
-                exchange
-            } else {
-                format!("{context}\n{exchange}")
+    // Mode A: fresh session, message only. No list, no history.
+    match run_fresh_session(db, instance_name, &cwd, false, &msg.text) {
+        Ok(reply) => {
+            let identity = SenderIdentity {
+                kind: SenderKind::Instance,
+                name: instance_name.to_string(),
+                instance_data: None,
+                session_id: None,
             };
-            let _ = db.kv_set(&context_key(instance_name), Some(&trim_context(&joined)));
-            true
+            let targets = [sender.to_string()];
+            match crate::commands::send::send_message(db, &identity, &reply, None, Some(&targets)) {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("cline worker: reply send failed: {e}");
+                    false
+                }
+            }
         }
         Err(e) => {
-            eprintln!("cline worker: reply send failed: {e}");
+            eprintln!("cline worker: {e}");
             false
         }
     }
+}
+
+/// Mode B (`hcom r <name>`): open a fresh session with the stored listing,
+/// the section 8 instruction, and `message`. Returns the reply text.
+pub(crate) fn run_resume_session(
+    db: &HcomDb,
+    name: &str,
+    cwd: &Path,
+    message: &str,
+) -> Result<String, String> {
+    let entries = load_sessions(db, name);
+    if entries.is_empty() {
+        return Err(format!(
+            "no Cline sessions recorded for '{name}'; send it a message first"
+        ));
+    }
+    let prompt = build_resume_prompt(&entries, message);
+    run_fresh_session(db, name, cwd, true, &prompt)
 }
 
 /// Last value of a `--flag value` or `--flag=value` in launch extras.
@@ -350,27 +485,63 @@ mod tests {
     }
 
     #[test]
-    fn build_prompt_without_context_is_message() {
-        assert_eq!(build_prompt("", "hello"), "hello");
-    }
-
-    #[test]
-    fn build_prompt_with_context_prepends() {
-        let p = build_prompt("User: a\nCline: b", "c");
-        assert!(p.contains("User: a"));
-        assert!(p.ends_with("New message:\nc"));
-    }
-
-    #[test]
-    fn trim_context_caps_chars() {
-        let big = "x".repeat(50_000);
-        assert!(trim_context(&big).chars().count() <= MAX_CONTEXT_CHARS);
-    }
-
-    #[test]
     fn new_id_detected() {
         let before = vec!["a".to_string()];
         let after = vec!["b".to_string(), "a".to_string()];
         assert_eq!(new_session_id(&before, &after).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn session_list_keeps_at_most_five_newest() {
+        let raw: Vec<String> = (0..7).map(|i| format!("{{\"id\":\"s{i}\",\"date\":\"2026-01-0{i}\"}}")).collect();
+        let parsed = parse_sessions_value(&format!("[{}]", raw.join(",")));
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].id, "s0");
+        assert_eq!(parsed[4].id, "s4");
+    }
+
+    #[test]
+    fn session_list_format_id_date_title() {
+        let entries = vec![
+            SessionEntry {
+                id: "111_aaa".to_string(),
+                date: "2026-12-15".to_string(),
+                title: Some("hello".to_string()),
+            },
+            SessionEntry {
+                id: "222_bbb".to_string(),
+                date: "2026-12-14".to_string(),
+                title: None,
+            },
+        ];
+        let text = format_session_list(&entries);
+        assert!(text.contains("- 111_aaa (2026-12-15) — hello"), "{text}");
+        assert!(text.contains("- 222_bbb (2026-12-14)"), "{text}");
+    }
+
+    #[test]
+    fn resume_prompt_order_list_instruction_message() {
+        let entries = vec![SessionEntry {
+            id: "111_aaa".to_string(),
+            date: "2026-12-15".to_string(),
+            title: None,
+        }];
+        let prompt = build_resume_prompt(&entries, "pergunte o fato");
+        let list_at = prompt.find("111_aaa").unwrap();
+        let instruction_at = prompt.find(RESUME_INSTRUCTION).unwrap();
+        let message_at = prompt.find("pergunte o fato").unwrap();
+        assert!(list_at < instruction_at && instruction_at < message_at);
+    }
+
+    #[test]
+    fn entry_date_title_reads_history_shape() {
+        let item = serde_json::json!({
+            "sessionId": "x",
+            "updatedAt": "2026-12-15T01:02:03.000Z",
+            "metadata": {"title": "contexto de teste"}
+        });
+        let (date, title) = entry_date_title(&item);
+        assert_eq!(date, "2026-12-15");
+        assert_eq!(title.as_deref(), Some("contexto de teste"));
     }
 }

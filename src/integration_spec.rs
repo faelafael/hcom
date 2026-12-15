@@ -2425,7 +2425,7 @@ pub static CLINE: IntegrationSpec = IntegrationSpec {
         extra_env: &[],
         notes: &[
             "Cline runs headless (no TUI): one `cline` execution per message.",
-            "Resume uses --id; session id is stored per agent name.",
+            "Resume (hcom r) opens a fresh session listing the last sessions.",
         ],
     },
     status_detail: StatusDetailSpec {
