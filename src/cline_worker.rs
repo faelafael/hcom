@@ -27,6 +27,13 @@
 //! execution failures stop it, after `MAX_CONSECUTIVE_RUN_FAILURES` in a row.
 //! Workers run under a tmux supervisor session (one per agent) that
 //! restarts `hcom listen` when it exits; without tmux, spawn is the fallback.
+//!
+//! Section 10: a failed reply send is retried (send only, never the Cline
+//! run) up to `REPLY_SEND_ATTEMPTS` times in total, waiting
+//! `REPLY_SEND_DELAY_SECS` between tries. One success stops the retries and
+//! keeps the `cline replied` status; if all attempts fail the status stays
+//! `reply failed`, the error is logged, and the worker keeps listening.
+//! No queue is created and nothing is written to disk for this.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -42,6 +49,13 @@ const MAX_SESSIONS_KEPT: usize = 5;
 /// in a row (a successful execution resets the count, even if its reply
 /// send then fails).
 pub(crate) const MAX_CONSECUTIVE_RUN_FAILURES: u32 = 3;
+
+/// Section 10: total reply-send attempts per Cline reply (first try plus
+/// retries). Only the send is repeated; the Cline execution never re-runs.
+pub(crate) const REPLY_SEND_ATTEMPTS: u32 = 3;
+
+/// Section 10: seconds to wait between reply-send attempts.
+pub(crate) const REPLY_SEND_DELAY_SECS: u64 = 10;
 
 /// Instruction required by section 8-B, verbatim in Portuguese.
 const RESUME_INSTRUCTION: &str = "Esta é uma continuação direta das sessões listadas. Antes de responder, revisite essas sessões para obter o contexto necessário.";
@@ -368,6 +382,41 @@ pub(crate) enum WorkerOutcome {
     RunFailed,
 }
 
+/// Send one reply, retrying the send only (section 10): up to
+/// `REPLY_SEND_ATTEMPTS` attempts total, waiting `REPLY_SEND_DELAY_SECS`
+/// between them. The same reply text and target are reused; the Cline
+/// execution that produced it never runs again. Each failed attempt is
+/// logged with its attempt number.
+fn send_reply_with_retry(
+    db: &HcomDb,
+    instance_name: &str,
+    reply: &str,
+    targets: &[String],
+) -> Result<(), String> {
+    let identity = SenderIdentity {
+        kind: SenderKind::Instance,
+        name: instance_name.to_string(),
+        instance_data: None,
+        session_id: None,
+    };
+    let mut last_err = String::new();
+    for attempt in 1..=REPLY_SEND_ATTEMPTS {
+        match crate::commands::send::send_message(db, &identity, reply, None, Some(targets)) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                if attempt < REPLY_SEND_ATTEMPTS {
+                    eprintln!(
+                        "cline worker: reply send failed (attempt {attempt}/{REPLY_SEND_ATTEMPTS}): {last_err}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(REPLY_SEND_DELAY_SECS));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Process the first message of a batch (mode A). The caller advances the
 /// cursor past the whole batch only on `Replied` and on `ReplyFailed`
 /// (the execution succeeded; re-running it would loop forever on a reply
@@ -390,17 +439,11 @@ pub(crate) fn process_first_message(
     // Mode A: fresh session, message only. No list, no history.
     match run_fresh_session(db, instance_name, &cwd, false, &msg.text) {
         Ok(reply) => {
-            let identity = SenderIdentity {
-                kind: SenderKind::Instance,
-                name: instance_name.to_string(),
-                instance_data: None,
-                session_id: None,
-            };
             let targets = [sender.to_string()];
-            match crate::commands::send::send_message(db, &identity, &reply, None, Some(&targets)) {
-                Ok(_) => WorkerOutcome::Replied,
+            match send_reply_with_retry(db, instance_name, &reply, &targets) {
+                Ok(()) => WorkerOutcome::Replied,
                 Err(e) => {
-                    eprintln!("cline worker: reply send failed: {e}");
+                    eprintln!("cline worker: reply send failed after {REPLY_SEND_ATTEMPTS} attempts: {e}");
                     WorkerOutcome::ReplyFailed
                 }
             }
@@ -646,6 +689,16 @@ mod tests {
     #[test]
     fn run_failure_limit_is_three() {
         assert_eq!(MAX_CONSECUTIVE_RUN_FAILURES, 3);
+    }
+
+    #[test]
+    fn reply_send_attempts_is_three() {
+        assert_eq!(REPLY_SEND_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn reply_send_delay_is_ten_seconds() {
+        assert_eq!(REPLY_SEND_DELAY_SECS, 10);
     }
 
     #[test]
