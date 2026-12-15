@@ -21,6 +21,12 @@
 //!
 //! Session ids are found by snapshotting `cline history --json` before and
 //! after a run, filtered by the agent's working directory.
+//!
+//! Section 9 (worker reliability): a failed reply send is logged as
+//! `reply failed` and the worker keeps listening; only repeated Cline
+//! execution failures stop it, after `MAX_CONSECUTIVE_RUN_FAILURES` in a row.
+//! Workers run under a tmux supervisor session (one per agent) that
+//! restarts `hcom listen` when it exits; without tmux, spawn is the fallback.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -31,6 +37,11 @@ use crate::shared::identity::{SenderIdentity, SenderKind};
 const DEFAULT_MODEL: &str = "cline-free/nemotron-3.5-super-vl";
 const DEFAULT_THINKING: &str = "high";
 const MAX_SESSIONS_KEPT: usize = 5;
+
+/// Section 9: stop the worker only after this many Cline executions fail
+/// in a row (a successful execution resets the count, even if its reply
+/// send then fails).
+pub(crate) const MAX_CONSECUTIVE_RUN_FAILURES: u32 = 3;
 
 /// Instruction required by section 8-B, verbatim in Portuguese.
 const RESUME_INSTRUCTION: &str = "Esta é uma continuação direta das sessões listadas. Antes de responder, revisite essas sessões para obter o contexto necessário.";
@@ -344,21 +355,36 @@ fn find_new_session_id(_db: &HcomDb, cwd: &Path, before: &[String]) -> Option<St
     new_session_id(before, &after)
 }
 
-/// Process the first message of a batch (mode A). Returns true when a reply
-/// was sent and the caller may advance the cursor past the whole batch.
-/// On failure the message stays unread: the caller must not advance.
+/// Outcome of one worker message, separating the two failure kinds
+/// (section 9): the Cline execution itself, and sending its reply back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerOutcome {
+    /// Cline ran and the reply was sent.
+    Replied,
+    /// Cline ran (or no reply could be addressed) but sending the reply
+    /// failed. The worker must keep listening.
+    ReplyFailed,
+    /// The Cline execution itself failed (no reply text).
+    RunFailed,
+}
+
+/// Process the first message of a batch (mode A). The caller advances the
+/// cursor past the whole batch only on `Replied` and on `ReplyFailed`
+/// (the execution succeeded; re-running it would loop forever on a reply
+/// that can never be delivered). On `RunFailed` the message stays unread
+/// so the caller can retry, up to `MAX_CONSECUTIVE_RUN_FAILURES`.
 pub(crate) fn process_first_message(
     db: &HcomDb,
     instance_name: &str,
     batch: &[crate::db::Message],
-) -> bool {
+) -> WorkerOutcome {
     let Some(msg) = batch.first() else {
-        return false;
+        return WorkerOutcome::RunFailed;
     };
     let sender = msg.from.trim();
     if sender.is_empty() || sender == instance_name {
-        eprintln!("cline worker: no usable sender for message; leaving unread");
-        return false;
+        eprintln!("cline worker: no usable sender for message; dropping it");
+        return WorkerOutcome::ReplyFailed;
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     // Mode A: fresh session, message only. No list, no history.
@@ -372,16 +398,16 @@ pub(crate) fn process_first_message(
             };
             let targets = [sender.to_string()];
             match crate::commands::send::send_message(db, &identity, &reply, None, Some(&targets)) {
-                Ok(_) => true,
+                Ok(_) => WorkerOutcome::Replied,
                 Err(e) => {
                     eprintln!("cline worker: reply send failed: {e}");
-                    false
+                    WorkerOutcome::ReplyFailed
                 }
             }
         }
         Err(e) => {
             eprintln!("cline worker: {e}");
-            false
+            WorkerOutcome::RunFailed
         }
     }
 }
@@ -427,7 +453,76 @@ pub(crate) fn flag_value(flags: &[String], names: &[&str]) -> Option<String> {
     found
 }
 
-/// Register N Cline agents (no TUI) and spawn one detached worker per agent.
+/// Shell single-quoting for building the tmux pane command.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// One tmux session per Cline worker: `hcom-cline-<sanitized agent name>`.
+pub(crate) fn tmux_session_name(agent_name: &str) -> String {
+    let sanitized: String = agent_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("hcom-cline-{sanitized}")
+}
+
+fn tmux_available() -> bool {
+    Command::new("tmux")
+        .arg("-V")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
+}
+
+/// Start the worker under tmux so it is restarted when it exits. The pane
+/// runs a shell loop: run `hcom listen`, log its exit, wait, run it again.
+/// `HCOM_DIR` is forwarded explicitly because a long-lived tmux server may
+/// carry an older environment. Returns false when tmux could not be used,
+/// so the caller falls back to a plain spawn.
+fn start_worker_tmux(exe: &Path, name: &str) -> bool {
+    if !tmux_available() {
+        return false;
+    }
+    let session = tmux_session_name(name);
+    let _ = Command::new("tmux")
+        .args(["kill-session", "-t", &session])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let mut env_prefix = String::from("HCOM_TOOL=cline");
+    if let Ok(dir) = std::env::var("HCOM_DIR") {
+        if !dir.is_empty() {
+            env_prefix.push_str(&format!(" HCOM_DIR={}", shell_quote(&dir)));
+        }
+    }
+    let worker = format!(
+        "{} {} listen --name {} --timeout 86400",
+        env_prefix,
+        shell_quote(&exe.to_string_lossy()),
+        shell_quote(name)
+    );
+    let pane_cmd = format!(
+        "while true; do {worker}; rc=$?; echo \"[hcom-cline {name}] worker exited rc=$rc; restarting in 2s\"; sleep 2; done"
+    );
+    Command::new("tmux")
+        .args(["new-session", "-d", "-s", &session, "-c"])
+        .arg(&cwd)
+        .arg(&pane_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
+}
+
+/// Register N Cline agents (no TUI) and start one supervised worker per agent.
 pub(crate) fn register_and_start_workers(
     db: &HcomDb,
     count: usize,
@@ -461,14 +556,17 @@ pub(crate) fn register_and_start_workers(
         );
         store_launch_options(db, &name, model, thinking);
         let exe = std::env::current_exe().context("Could not locate the invoked binary")?;
-        std::process::Command::new(exe)
-            .args(["listen", "--name", &name, "--timeout", "86400"])
-            .env("HCOM_TOOL", "cline")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .with_context(|| format!("could not start cline worker for {name}"))?;
+        if !start_worker_tmux(&exe, &name) {
+            // No tmux (or it refused): plain detached spawn, as before.
+            std::process::Command::new(&exe)
+                .args(["listen", "--name", &name, "--timeout", "86400"])
+                .env("HCOM_TOOL", "cline")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .with_context(|| format!("could not start cline worker for {name}"))?;
+        }
         names.push(name);
     }
     Ok(names)
@@ -531,6 +629,23 @@ mod tests {
         let instruction_at = prompt.find(RESUME_INSTRUCTION).unwrap();
         let message_at = prompt.find("pergunte o fato").unwrap();
         assert!(list_at < instruction_at && instruction_at < message_at);
+    }
+
+    #[test]
+    fn tmux_session_name_sanitizes_agent_name() {
+        assert_eq!(tmux_session_name("gore"), "hcom-cline-gore");
+        assert_eq!(tmux_session_name("a b:c/d"), "hcom-cline-a-b-c-d");
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("abc"), "'abc'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn run_failure_limit_is_three() {
+        assert_eq!(MAX_CONSECUTIVE_RUN_FAILURES, 3);
     }
 
     #[test]

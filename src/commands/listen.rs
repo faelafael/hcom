@@ -331,6 +331,7 @@ fn listen_loop(
     notify_server: Option<&NotifyServer>,
     shutdown: &AtomicBool,
 ) -> i32 {
+    let mut run_failures: u32 = 0;
     loop {
         // Check for SIGTERM
         if shutdown.load(Ordering::Relaxed) {
@@ -358,15 +359,44 @@ fn listen_loop(
             // then continues so the worker keeps serving this agent.
             if crate::cline_worker::is_cline_data(instance_data) {
                 crate::cli_context::claim_inline_delivery();
-                if crate::cline_worker::process_first_message(db, instance_name, &batch.messages) {
-                    if let Some(last) = batch.messages.last().and_then(|m| m.event_id) {
-                        let _ = db.advance_instance_cursor(instance_name, last);
+                use crate::cline_worker::WorkerOutcome;
+                match crate::cline_worker::process_first_message(db, instance_name, &batch.messages)
+                {
+                    // Reply sent: advance the cursor, keep listening.
+                    WorkerOutcome::Replied => {
+                        run_failures = 0;
+                        if let Some(last) = batch.messages.last().and_then(|m| m.event_id) {
+                            let _ = db.advance_instance_cursor(instance_name, last);
+                        }
+                        set_listen_done_status(db, instance_name, instance_data, "cline replied");
                     }
-                    set_listen_done_status(db, instance_name, instance_data, "cline replied");
-                } else {
-                    set_listen_done_status(db, instance_name, instance_data, "cline run failed");
-                    // Stop after a failed run: messages stay unread for retry.
-                    return 1;
+                    // Execution succeeded, sending the reply failed: the
+                    // worker must not die. Advance the cursor so a reply
+                    // that can never be delivered is not re-run in a loop,
+                    // and keep listening.
+                    WorkerOutcome::ReplyFailed => {
+                        run_failures = 0;
+                        if let Some(last) = batch.messages.last().and_then(|m| m.event_id) {
+                            let _ = db.advance_instance_cursor(instance_name, last);
+                        }
+                        set_listen_done_status(db, instance_name, instance_data, "reply failed");
+                        eprintln!(
+                            "cline worker: reply failed for '{instance_name}'; continuing to listen"
+                        );
+                    }
+                    // Execution failure: the message stays unread for
+                    // retry. Only repeated failures stop the worker.
+                    WorkerOutcome::RunFailed => {
+                        run_failures += 1;
+                        set_listen_done_status(db, instance_name, instance_data, "cline run failed");
+                        eprintln!(
+                            "cline worker: run failed for '{instance_name}' ({run_failures}/{})",
+                            crate::cline_worker::MAX_CONSECUTIVE_RUN_FAILURES
+                        );
+                        if run_failures >= crate::cline_worker::MAX_CONSECUTIVE_RUN_FAILURES {
+                            return 1;
+                        }
+                    }
                 }
                 continue;
             }
