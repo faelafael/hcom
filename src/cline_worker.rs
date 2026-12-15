@@ -311,23 +311,12 @@ struct RunOutcome {
     error_text: String,
 }
 
-fn run_cline(cwd: &Path, model: &str, thinking: &str, allow_tools: bool, prompt: &str) -> RunOutcome {
+fn run_cline(cwd: &Path, model: &str, thinking: &str, prompt: &str) -> RunOutcome {
     let mut command = Command::new("cline");
     command.current_dir(cwd).stdin(Stdio::null());
-    if allow_tools {
-        // Mode B must revisit old sessions by running export/read tools.
-        command.args(["--json", "-y", "-m", model, "--thinking", thinking]);
-    } else {
-        command.args([
-            "--json",
-            "--auto-approve",
-            "false",
-            "-m",
-            model,
-            "--thinking",
-            thinking,
-        ]);
-    }
+    // Tools are auto-approved (-y) in both modes: a worker must never block
+    // waiting for a prompt no human will answer.
+    command.args(["--json", "-y", "-m", model, "--thinking", thinking]);
     command.arg(prompt);
     match command.output() {
         Ok(output) => RunOutcome {
@@ -347,13 +336,12 @@ pub(crate) fn run_fresh_session(
     db: &HcomDb,
     name: &str,
     cwd: &Path,
-    allow_tools: bool,
     prompt: &str,
 ) -> Result<String, String> {
     let model = load_option(db, &model_key(name), DEFAULT_MODEL);
     let thinking = load_option(db, &thinking_key(name), DEFAULT_THINKING);
     let before = history_session_ids(cwd);
-    let outcome = run_cline(cwd, &model, &thinking, allow_tools, prompt);
+    let outcome = run_cline(cwd, &model, &thinking, prompt);
     let Some(reply) = outcome.text.filter(|t| !t.trim().is_empty()) else {
         let first = outcome.error_text.lines().next().unwrap_or("no output");
         return Err(format!("cline run failed: {first}"));
@@ -437,7 +425,7 @@ pub(crate) fn process_first_message(
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     // Mode A: fresh session, message only. No list, no history.
-    match run_fresh_session(db, instance_name, &cwd, false, &msg.text) {
+    match run_fresh_session(db, instance_name, &cwd, &msg.text) {
         Ok(reply) => {
             let targets = [sender.to_string()];
             match send_reply_with_retry(db, instance_name, &reply, &targets) {
@@ -470,7 +458,7 @@ pub(crate) fn run_resume_session(
         ));
     }
     let prompt = build_resume_prompt(&entries, message);
-    run_fresh_session(db, name, cwd, true, &prompt)
+    run_fresh_session(db, name, cwd, &prompt)
 }
 
 /// Last value of a `--flag value` or `--flag=value` in launch extras.
